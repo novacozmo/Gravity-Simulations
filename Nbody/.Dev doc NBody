@@ -32,3 +32,14 @@ All it took was moving the first position half step to before tree creation and 
 After all that work, I broke the 1,000,000 particle barrier. It runs ~15fps with N=2,000,000 and the frame time scales roughly O(nlogn) as expected [see https://www.desmos.com/calculator/xfcfxqrpbl]. 
 I’ve learned a lot from this program including how to make parallel functions and algorithms, work with the GPU, and even some behaviors of 2d gravity simulations.
 But I think, at least for now, I have finished this program.
+
+Hi, its me from like a couple months later, that was a huge lie.
+Recently I learned Julia and CUDA.jl and made bhmerge.jl. For this project I wanted to add smooth particle hydrodynamics. The fun thing about that is SPH needs particles to find their neighbors.
+Normal grids suck for this because, especially in astrophysics simulations, theres a huge disparity in densities so particles end up checking way more than they need. 
+Well, I have a perfectly working tree already... its just in python. A bit of converting later and voila! hydrodynamics. But thats not gravitational N body. That didnt happen until like 5 days before I'm writing this.
+I realized "hey i basically have everything i need to make an N body sim!" first pass wasn't terrible, like 15fps at a million bodies. But it wasnt better. So i went on an optimizing spree.
+I minimized as much math as physically possible, used morton ordered particles to reduce warp divergence, stripped it down to all it needed to work. 
+I had to minimize the memory usage as much as possible because I realized the performance was very much linked to that.
+All of that to say, 150+ fps on average with 2^20 (just over 1,000,000) particles, in 3d. (It even hit 200fps in some runs with very ideal situations for barnes hut to shine)
+Now it does only run at 70fps with 2^21 bodies, which is horrendous scaling, but a bit of profiling reveals that a lot of that lost time is from the sort.
+You guessed it. Back to making a radix sort.
