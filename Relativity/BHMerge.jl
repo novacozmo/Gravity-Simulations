@@ -8,6 +8,7 @@ n=131_072 #divisible by 256
 a0=35
 mparticle=4
 
+
 m=1
 c=1
 dt=0.05
@@ -161,9 +162,10 @@ function mortonCodeGPU!(pos,codes, mins, maxs)
     dx=maxs[1]-mins[1]
     dy=maxs[2]-mins[2]
     dz=maxs[3]-mins[3]
-    x1=(pos[i,1]-mins[1])/dx*Float32(2.0^21-1)
-    y1=(pos[i,2]-mins[2])/dy*Float32(2.0^21-1)
-    z1=(pos[i,3]-mins[3])/dz*Float32(2.0^21-1)
+    dmax=max(dx,max(dy,dz))
+    x1=(pos[i,1]-mins[1])/dmax*Float32(2.0^21-1)
+    y1=(pos[i,2]-mins[2])/dmax*Float32(2.0^21-1)
+    z1=(pos[i,3]-mins[3])/dmax*Float32(2.0^21-1)
     x=UInt64(floor(x1))
     y=UInt64(floor(y1))
     z=UInt64(floor(z1))
@@ -226,13 +228,14 @@ end
 nodeN=2*n-1
 nodeRangeField=CUDA.zeros(Int32, nodeN,2)
 nodeParentField=CUDA.zeros(Int32, nodeN)
-nodeChildField=CUDA.zeros(Int32, nodeN,3)
+nodeChildField=CUDA.zeros(Int32, nodeN,2)
 nodeABoundField=CUDA.zeros(Float32, nodeN,3) #min x,y
 nodeBBoundField=CUDA.zeros(Float32, nodeN,3) #max x,y
+nodeNextField=CUDA.zeros(Int32,nodeN)
 ready=CUDA.zeros(Int32, nodeN)
 
 function createTree!(nodeRangeField, nodeParentField, nodeChildField,
-                     nodeABoundField, nodeBBoundField,
+                     nodeABoundField, nodeBBoundField, nodeNextField,
                     pos, codes, n, pointers, reversePointers) #create the binary LVBH tree
     g=(blockIdx().x - 1)*blockDim().x + threadIdx().x
     if g<=2n-1
@@ -248,6 +251,17 @@ function createTree!(nodeRangeField, nodeParentField, nodeChildField,
             nodeABoundField[i,3]=pos[p,3]
             nodeBBoundField[i,3]=pos[p,3]
             reversePointers[p]=i
+            j=i
+            if j>=n
+                next=0
+            else
+                if findK(j,j+1,codes,n)>findK(j,j-1,codes,n)
+                    next=j+n+1
+                else
+                    next=j+1
+                end
+            end
+            nodeNextField[i]=next
         else
             if g==n+1
                 nodeParentField[g]=0
@@ -300,26 +314,42 @@ function createTree!(nodeRangeField, nodeParentField, nodeChildField,
             nodeChildField[idx+1,2]=right+1
             nodeParentField[left+1]=idx+1
             nodeParentField[right+1]=idx+1
+            j=R+1
+            if j>=n
+                next=0
+            else
+                if findK(j,j+1,codes,n)>findK(j,j-1,codes,n)
+                    next=j+n+1
+                else
+                    next=j+1
+                end
+            end
+            nodeNextField[idx+1]=next
         end
     end
     nothing
 end
 
-function accumulateBounds(nodeABoundField, nodeBBoundField, nodeParentField, ready)
+function accumulateBounds(nodeABoundField, nodeBBoundField, nodeParentField, nodeChildField,ready)
     i=(blockIdx().x - 1)*blockDim().x + threadIdx().x
     p=nodeParentField[i]
     r=1
     while p!=0 && r==1
-        CUDA.@atomic nodeABoundField[p,1]=min(nodeABoundField[p,1],nodeABoundField[i,1])
-        CUDA.@atomic nodeABoundField[p,2]=min(nodeABoundField[p,2],nodeABoundField[i,2])
-        CUDA.@atomic nodeABoundField[p,3]=min(nodeABoundField[p,3],nodeABoundField[i,3])
-        CUDA.@atomic nodeBBoundField[p,1]=max(nodeBBoundField[p,1],nodeBBoundField[i,1])
-        CUDA.@atomic nodeBBoundField[p,2]=max(nodeBBoundField[p,2],nodeBBoundField[i,2])
-        CUDA.@atomic nodeBBoundField[p,3]=max(nodeBBoundField[p,3],nodeBBoundField[i,3])
         CUDA.threadfence()
         r=CUDA.atomic_add!(pointer(ready,p),Int32(1))
-        i=p
-        p=nodeParentField[i]
+        if r==1
+            lc=nodeChildField[p,1]
+            rc=nodeChildField[p,2]
+            nodeABoundField[p,1]=min(nodeABoundField[lc,1],nodeABoundField[rc,1])
+            nodeABoundField[p,2]=min(nodeABoundField[lc,2],nodeABoundField[rc,2])
+            nodeABoundField[p,3]=min(nodeABoundField[lc,3],nodeABoundField[rc,3])
+            nodeBBoundField[p,1]=max(nodeBBoundField[lc,1],nodeBBoundField[rc,1])
+            nodeBBoundField[p,2]=max(nodeBBoundField[lc,2],nodeBBoundField[rc,2])
+            nodeBBoundField[p,3]=max(nodeBBoundField[lc,3],nodeBBoundField[rc,3])
+        else
+            break
+        end
+        p=nodeParentField[p]
     end
     nothing
 end
@@ -461,25 +491,26 @@ function d2W(x,h)
     return y/V
 end
 
-stackSize=256
-traversalStack=CUDA.zeros(Int32, n,stackSize)
 rhoField=CUDA.zeros(Float32, n)
 pField=CUDA.zeros(Float32, n)
 
-function getRhoP(traversalStack, k,rho0, pos,n,mparticle,h, active,rhoField,pField, pointers, nodeABoundField,nodeBBoundField,nodeChildField)
-    i=(blockIdx().x - 1)*blockDim().x + threadIdx().x
+function getRhoP(nodeNextField, k,rho0, pos,n,mparticle,h, active,rhoField,pField, pointers, nodeABoundField,nodeBBoundField,nodeChildField)
+    iinv=(blockIdx().x - Int32(1))*blockDim().x + threadIdx().x
+    @inbounds begin
+    i=pointers[iinv]
     if active[i]==1
         return
     end
     x=pos[i,1]
     y=pos[i,2]
     z=pos[i,3]
-    stackTop=2
-    traversalStack[i,1]=n+1
+    s=n+Int32(1)
+    x=pos[i,1]
+    y=pos[i,2]
+    z=pos[i,3]
     h2=h*h
     rhoi=Float32(0.0)
-    while stackTop>1
-        s=traversalStack[i,stackTop-1]
+    while s!=0
         aBoundX=nodeABoundField[s,1]
         aBoundY=nodeABoundField[s,2]
         aBoundZ=nodeABoundField[s,3]
@@ -499,36 +530,31 @@ function getRhoP(traversalStack, k,rho0, pos,n,mparticle,h, active,rhoField,pFie
                 if active[j]==0
                     rhoi+=W(sqrt(r2),h)
                 end
-                stackTop-=1
-                
+                s=nodeNextField[s]
             else
-                if stackTop<=257
-                    traversalStack[i,stackTop-1]=nodeChildField[s,1]
-                end
-                if stackTop<=256
-                    traversalStack[i,stackTop]=nodeChildField[s,2]
-                    stackTop+=1
-                end
+                s=nodeChildField[s,1]
             end
         else
-            stackTop-=1
+            s=nodeNextField[s]
         end
     end
     rhoi=rhoi*mparticle
     rhoField[i]=rhoi
     pField[i]=k*(rhoi-rho0)
+    end
     nothing
 end
 
 vF=CUDA.zeros(Float32, n)
 #https://www.cs.cornell.edu/courses/cs5643/2015sp/stuff/BridsonFluidsCourseNotes_SPH_pp83-86.pdf
-function navierStokes(traversalStack, pointers, pos,vel,vF,n,dt,h,mparticle, active,rhoField,pField,mu, nodeABoundField,nodeBBoundField,nodeChildField)
-    i=(blockIdx().x - 1)*blockDim().x + threadIdx().x
+function navierStokes(nodeNextField, pointers, pos,vel,vF,n,dt,h,mparticle, active,rhoField,pField,mu, nodeABoundField,nodeBBoundField,nodeChildField)
+    iinv=(blockIdx().x - 1)*blockDim().x + threadIdx().x
+    @inbounds begin
+    i=pointers[iinv]
     x=pos[i,1]
     y=pos[i,2]
     z=pos[i,3]
-    stackTop=2
-    traversalStack[i,1]=n+1
+    s=n+Int32(1)
     h2=h*h
     p_i=pField[i]
     v_ix=vel[i,1]
@@ -544,8 +570,7 @@ function navierStokes(traversalStack, pointers, pos,vel,vF,n,dt,h,mparticle, act
     fViscX=Float32(0.0)
     fViscY=Float32(0.0)
     fViscZ=Float32(0.0)
-    while stackTop>1
-        s=traversalStack[i,stackTop-1]
+    while s!=0
         aBoundX=nodeABoundField[s,1]
         aBoundY=nodeABoundField[s,2]
         aBoundZ=nodeABoundField[s,3]
@@ -579,21 +604,13 @@ function navierStokes(traversalStack, pointers, pos,vel,vF,n,dt,h,mparticle, act
                     fViscX+=viscM*(vel[j,1]-v_ix)
                     fViscY+=viscM*(vel[j,2]-v_iy)
                     fViscZ+=viscM*(vel[j,3]-v_iz)
-                    stackTop-=1
-                else
-                    stackTop-=1
                 end
+                s=nodeNextField[s,1]
             else
-                if stackTop<=257
-                    traversalStack[i,stackTop-1]=nodeChildField[s,1]
-                end
-                if stackTop<=256
-                    traversalStack[i,stackTop]=nodeChildField[s,2]
-                    stackTop+=1
-                end
+                s=nodeChildField[s]
             end
         else
-            stackTop-=1
+            s=nodeNextField[s]
         end
     end
     ax=(fPressX+fViscX)*mparticle/rhoField[i]
@@ -604,6 +621,7 @@ function navierStokes(traversalStack, pointers, pos,vel,vF,n,dt,h,mparticle, act
     vel[i,3]+=az*dt
     vF[i]=sqrt(v_ix*v_ix+v_iy*v_iy+v_iz*v_iz)
     nothing
+    end
 end
 
 trds=min(256,n)
@@ -629,11 +647,11 @@ function sim()
     fill!(nodeBBoundField,-Inf32)
     fill!(ready,0)
     @cuda threads=trdsNode blocks=blksNode createTree!(nodeRangeField, nodeParentField, nodeChildField,
-        nodeABoundField, nodeBBoundField, pos, codes, n, pointers, reversePointers)
-    @cuda threads=trds blocks=blks accumulateBounds(nodeABoundField, nodeBBoundField, nodeParentField, ready)
+        nodeABoundField, nodeBBoundField, nodeNextField, pos, codes, n, pointers, reversePointers)
+    @cuda threads=trds blocks=blks accumulateBounds(nodeABoundField, nodeBBoundField, nodeParentField, nodeChildField, ready)
     #SPH
-    @cuda threads=trds blocks=blks getRhoP(traversalStack, k,rho0, pos,n,mparticle,h, active,rhoField,pField, pointers, nodeABoundField,nodeBBoundField,nodeChildField)
-    @cuda threads=trds blocks=blks navierStokes(traversalStack, pointers, pos,vel,vF,n,dt,h,mparticle, active,rhoField,pField, mu, nodeABoundField,nodeBBoundField,nodeChildField)
+    @cuda threads=trds blocks=blks getRhoP(nodeNextField, k,rho0, pos,n,mparticle,h, active,rhoField,pField, pointers, nodeABoundField,nodeBBoundField,nodeChildField)
+    @cuda threads=trds blocks=blks navierStokes(nodeNextField, pointers, pos,vel,vF,n,dt,h,mparticle, active,rhoField,pField, mu, nodeABoundField,nodeBBoundField,nodeChildField)
     #Grav
     @cuda threads=1 postNewtonBH(bhPos, bhVel, m,dt)
     @cuda threads=trds blocks=blks gravitateParticles!(pos, bhPos, vel, n, m,  dt, active)
